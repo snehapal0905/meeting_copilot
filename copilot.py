@@ -229,6 +229,45 @@ def start_dodging(root, interval_ms=80, margin=12):
     root.after(interval_ms, tick)
 
 
+# ---------------- global hotkeys (Windows) ----------------
+def start_hotkeys(root):
+    """Ctrl+Shift+Q = quit, Ctrl+Shift+H = hide/show. Work from any app."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    MOD = 0x2 | 0x4 | 0x4000          # Ctrl + Shift, no auto-repeat
+    QUIT, TOGGLE = 1, 2
+    pressed = queue.Queue()
+
+    def listen():
+        ok_q = user32.RegisterHotKey(None, QUIT, MOD, ord("Q"))
+        ok_h = user32.RegisterHotKey(None, TOGGLE, MOD, ord("H"))
+        if not (ok_q and ok_h):
+            print("hotkey registration failed (another app may use Ctrl+Shift+Q/H)")
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0312:      # WM_HOTKEY
+                pressed.put(msg.wParam)
+
+    threading.Thread(target=listen, daemon=True).start()
+
+    def poll():
+        while not pressed.empty():
+            key = pressed.get()
+            if key == QUIT:
+                root.destroy()
+                return
+            if key == TOGGLE:
+                if root.state() == "withdrawn":
+                    root.deiconify()
+                    root.attributes("-topmost", True)
+                else:
+                    root.withdraw()
+        root.after(100, poll)
+
+    root.after(100, poll)
+
+
 # ---------------- UI ----------------
 class App:
     def __init__(self, root, brain, utter_q):
@@ -369,6 +408,7 @@ def main():
         app.listen_text = app.status.cget("text")
     if not args.no_dodge:
         start_dodging(root)
+    start_hotkeys(root)
     try:
         root.mainloop()
     finally:
