@@ -4,7 +4,8 @@ A desktop assistant that listens to your online meetings (Zoom, Google Meet, Tea
 
 ## Features
 
-- **Listens to meeting audio** from your speakers through Windows loopback capture. Your microphone is optional (`--mic`).
+- **Listens to meeting audio** through Windows loopback capture. Your microphone is optional (`--mic`).
+- **Works with any headphones:** laptop speakers, 3.5 mm earphones, USB-C earphones, and Bluetooth headphones or AirPods, including their "Hands-Free" call mode. It listens to every output device at once and picks up devices you plug in or connect mid-meeting. With `--mic`, it follows whichever mic is currently the Windows default.
 - **Fast transcription** with Groq Whisper (`whisper-large-v3-turbo`).
 - **Detects questions** with an LLM (`openai/gpt-oss-120b`) and skips small talk such as "can you hear me?".
 - **Background notes:** put your agenda or project facts in `notes.txt` and answers will use them.
@@ -41,6 +42,6 @@ copy .env.example .env      # then paste your Groq API key into .env
 
 ## Notes
 
-- It hears the default output device only. Set your headset as the default if you use one.
+- The live transcript shows lines like `[audio] listening: Headphones (AirPods)` when a device is connected or removed.
 - Hiding from screen shares needs Windows 10 version 2004 or newer.
 - Your mouse pointer is still visible to others if you move it over the window.
