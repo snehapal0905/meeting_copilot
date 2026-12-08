@@ -178,6 +178,57 @@ def hide_from_screen_share(root):
     return bool(ok)
 
 
+# ---------------- dodge the cursor (Windows) ----------------
+def start_dodging(root, interval_ms=80, margin=12):
+    """When the mouse pointer enters the window, jump to the screen corner farthest
+    from it. Hold Ctrl to stop dodging (to scroll, select text or type)."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    root.update_idletasks()
+    hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    VK_CONTROL, MONITOR_DEFAULTTONEAREST = 0x11, 2
+    SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x1, 0x4, 0x10
+
+    def tick():
+        try:
+            pt, rect = wintypes.POINT(), wintypes.RECT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            inside = rect.left <= pt.x < rect.right and rect.top <= pt.y < rect.bottom
+            ctrl_held = user32.GetAsyncKeyState(VK_CONTROL) & 0x8000
+            if inside and not ctrl_held:
+                # corners of the work area (screen minus taskbar) of the window's monitor
+                mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+                user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                                       ctypes.byref(mi))
+                wa = mi.rcWork
+                w, h = rect.right - rect.left, rect.bottom - rect.top
+                xs = (wa.left + margin, wa.right - w - margin)
+                ys = (wa.top + margin, wa.bottom - h - margin)
+                best = None
+                for x in xs:
+                    for y in ys:
+                        if x <= pt.x < x + w and y <= pt.y < y + h:
+                            continue  # cursor would still be on it
+                        d = (x + w / 2 - pt.x) ** 2 + (y + h / 2 - pt.y) ** 2
+                        if best is None or d > best[0]:
+                            best = (d, x, y)
+                if best:
+                    user32.SetWindowPos(hwnd, 0, int(best[1]), int(best[2]), 0, 0,
+                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        except Exception as e:
+            print("dodge error:", e)
+        root.after(interval_ms, tick)
+
+    root.after(interval_ms, tick)
+
+
 # ---------------- UI ----------------
 class App:
     def __init__(self, root, brain, utter_q):
@@ -292,6 +343,8 @@ def main():
                     help="silence level; raise it if background noise keeps triggering")
     ap.add_argument("--visible", action="store_true",
                     help="do NOT hide the window from screen sharing")
+    ap.add_argument("--no-dodge", action="store_true",
+                    help="do NOT move the window away when the mouse comes over it")
     args = ap.parse_args()
 
     load_env()
@@ -314,6 +367,8 @@ def main():
         app.status.config(text=("● Listening · hidden from share" if hidden
                                 else "● Listening · NOT hidden (old Windows?)"))
         app.listen_text = app.status.cget("text")
+    if not args.no_dodge:
+        start_dodging(root)
     try:
         root.mainloop()
     finally:
