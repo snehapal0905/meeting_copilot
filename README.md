@@ -9,6 +9,7 @@ A desktop assistant that listens to your online meetings (Zoom, Google Meet, Tea
 - **Detects questions** with an LLM (`openai/gpt-oss-120b`) and skips small talk such as "can you hear me?".
 - **Background notes:** put your agenda or project facts in `notes.txt` and answers will use them.
 - **Hidden from screen sharing:** you can see the window, but it doesn't appear in screen shares, recordings or screenshots, and it has no taskbar button.
+- **Moves out of the way:** when your mouse pointer comes over the window, it jumps to the screen corner farthest from the pointer. Hold **Ctrl** to keep it in place so you can scroll or type.
 - **Type a question** into the input box to ask it yourself.
 - **Answers are saved** to `meeting_log.md`.
 
@@ -34,6 +35,7 @@ copy .env.example .env      # then paste your Groq API key into .env
 | `run.bat` | Meeting audio (other people) |
 | `run-with-mic.bat` | Meeting audio + your microphone |
 | `python copilot.py --visible` | Same as `run.bat`, but the window shows in screen shares |
+| `python copilot.py --no-dodge` | Same as `run.bat`, but the window doesn't move away from the mouse |
 | `python copilot.py --threshold 0.02` | Use a higher value if background noise keeps triggering it |
 
 ## Notes
