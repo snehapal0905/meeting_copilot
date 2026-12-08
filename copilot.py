@@ -1,0 +1,324 @@
+"""
+Meeting Copilot - listens to your meeting audio, detects questions, and answers them.
+
+How it works:
+  1. Captures system audio (whatever plays through your speakers: Zoom/Meet/Teams)
+     and optionally your microphone.
+  2. Cuts the audio into utterances using silence detection.
+  3. Transcribes each utterance with Groq Whisper.
+  4. Sends recent transcript to a Groq LLM, which decides whether a question was
+     asked and, if so, writes a short answer.
+  5. Shows transcript + answers in a small always-on-top window.
+
+Run:  python copilot.py            (system audio only)
+      python copilot.py --mic      (system audio + your mic)
+"""
+
+import argparse
+import io
+import json
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+import wave
+from collections import deque
+from pathlib import Path
+from tkinter import scrolledtext
+
+import numpy as np
+import soundcard as sc
+from groq import Groq
+
+HERE = Path(__file__).parent
+
+# ---------------- config ----------------
+SAMPLE_RATE = 16000
+BLOCK_SEC = 0.1                  # audio read size
+SILENCE_RMS = 0.008              # below this = silence (tune with --threshold)
+END_SILENCE_SEC = 0.9            # this much silence ends an utterance
+MIN_UTTER_SEC = 0.8              # ignore blips shorter than this
+MAX_UTTER_SEC = 25               # force-cut long monologues
+STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
+LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
+CONTEXT_LINES = 12               # transcript lines the LLM sees
+
+
+def load_env():
+    env = HERE / ".env"
+    if env.exists():
+        for line in env.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"'))
+
+
+def load_notes():
+    """Optional background knowledge: put anything in notes.txt (agenda, project facts, your resume...)."""
+    p = HERE / "notes.txt"
+    return p.read_text(encoding="utf-8")[:12000] if p.exists() else ""
+
+
+# ---------------- audio ----------------
+def to_wav_bytes(audio: np.ndarray) -> bytes:
+    pcm = (np.clip(audio, -1, 1) * 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def capture_loop(device, label, out_q, stop, threshold):
+    """Read audio from one device, split on silence, push (label, audio) utterances."""
+    frames = int(SAMPLE_RATE * BLOCK_SEC)
+    chunks, silent_for, speaking = [], 0.0, False
+    with device.recorder(samplerate=SAMPLE_RATE, channels=1) as rec:
+        while not stop.is_set():
+            block = rec.record(numframes=frames).flatten()
+            rms = float(np.sqrt(np.mean(block ** 2))) if block.size else 0.0
+            if rms > threshold:
+                speaking, silent_for = True, 0.0
+                chunks.append(block)
+            elif speaking:
+                chunks.append(block)
+                silent_for += BLOCK_SEC
+            dur = len(chunks) * BLOCK_SEC
+            if speaking and (silent_for >= END_SILENCE_SEC or dur >= MAX_UTTER_SEC):
+                if dur - silent_for >= MIN_UTTER_SEC:
+                    out_q.put((label, np.concatenate(chunks)))
+                chunks, silent_for, speaking = [], 0.0, False
+
+
+# ---------------- brain ----------------
+SYSTEM_PROMPT = """You are a live meeting copilot. You receive the latest lines of a meeting transcript
+(speech-to-text, so expect small errors). Look ONLY at the LAST line.
+
+If the last line (possibly combined with the line before it) contains a real question or a request
+someone expects an answer to, answer it. Ignore greetings, small talk ("how are you?"),
+rhetorical questions, and "can you hear me?" type checks.
+
+Reply ONLY with JSON:
+{"is_question": true/false, "question": "<cleaned-up question>", "answer": "<answer>"}
+
+Answer rules: be direct and correct, 1-4 short sentences or up to 4 bullet points, phrased so the
+user can say it out loud. Use the background notes when relevant. If you genuinely don't know a
+fact (e.g. something private to the team), say what you'd need to check instead of inventing it.
+Reply in the same language the question was asked in (Hinglish in Roman script if Hinglish)."""
+
+
+class Brain:
+    def __init__(self, notes):
+        self.client = Groq()
+        self.notes = notes
+        self.history = deque(maxlen=CONTEXT_LINES)
+        self.last_question = ""
+
+    def transcribe(self, audio):
+        r = self.client.audio.transcriptions.create(
+            file=("utt.wav", to_wav_bytes(audio)), model=STT_MODEL, temperature=0.0
+        )
+        text = (r.text or "").strip()
+        # Whisper hallucinates these on near-silence
+        junk = {"thank you.", "thanks for watching.", "you", "bye.", ".", ""}
+        return "" if text.lower() in junk else text
+
+    def check(self, speaker, text):
+        self.history.append(f"{speaker}: {text}")
+        user = ""
+        if self.notes:
+            user += f"BACKGROUND NOTES:\n{self.notes}\n\n"
+        user += "TRANSCRIPT:\n" + "\n".join(self.history)
+        r = self.client.chat.completions.create(
+            model=LLM_MODEL,
+            messages=[{"role": "system", "content": SYSTEM_PROMPT},
+                      {"role": "user", "content": user}],
+            response_format={"type": "json_object"},
+            temperature=0.3,
+            max_tokens=1500,
+            **({"reasoning_effort": "low"} if "gpt-oss" in LLM_MODEL else {}),
+        )
+        data = json.loads(r.choices[0].message.content)
+        if not data.get("is_question"):
+            return None
+        q = data.get("question", "").strip()
+        if q and q.lower() == self.last_question.lower():
+            return None
+        self.last_question = q
+        return q, data.get("answer", "").strip()
+
+    def ask(self, question):
+        """Manual question typed into the box."""
+        self.history.append(f"Me (typed): {question}")
+        return self.check("Me (typed)", question) or (question, "(No answer - rephrase as a question)")
+
+
+# ---------------- stealth (Windows) ----------------
+def hide_from_screen_share(root):
+    """Window stays visible to you but is left out of screen shares, recordings
+    and screenshots (Windows 10 2004+). Also removes the taskbar button."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    root.update_idletasks()
+    hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+
+    WDA_EXCLUDEFROMCAPTURE = 0x11
+    ok = user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE)
+
+    # tool window = no taskbar button, not in Alt+Tab
+    GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = -20, 0x80, 0x40000
+    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
+    root.withdraw()
+    root.deiconify()   # re-show so the new style takes effect
+    return bool(ok)
+
+
+# ---------------- UI ----------------
+class App:
+    def __init__(self, root, brain, utter_q):
+        self.root, self.brain, self.utter_q = root, brain, utter_q
+        self.ui_q = queue.Queue()
+        self.paused = False
+
+        root.title("Meeting Copilot")
+        root.geometry("460x640+40+40")
+        root.attributes("-topmost", True)
+        root.configure(bg="#111")
+
+        top = tk.Frame(root, bg="#111")
+        top.pack(fill="x", padx=8, pady=(8, 4))
+        self.status = tk.Label(top, text="● Listening", fg="#4ade80", bg="#111",
+                               font=("Segoe UI", 10, "bold"))
+        self.status.pack(side="left")
+        tk.Button(top, text="Clear", command=self.clear, bg="#222", fg="#ddd",
+                  relief="flat").pack(side="right", padx=2)
+        self.pause_btn = tk.Button(top, text="Pause", command=self.toggle, bg="#222",
+                                   fg="#ddd", relief="flat")
+        self.pause_btn.pack(side="right", padx=2)
+
+        tk.Label(root, text="ANSWERS", fg="#888", bg="#111",
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=8)
+        self.answers = scrolledtext.ScrolledText(root, wrap="word", height=18, bg="#1a1a1a",
+                                                 fg="#eee", font=("Segoe UI", 11),
+                                                 relief="flat", padx=8, pady=6)
+        self.answers.pack(fill="both", expand=True, padx=8)
+        self.answers.tag_config("q", foreground="#facc15", font=("Segoe UI", 11, "bold"))
+        self.answers.tag_config("a", foreground="#f5f5f5")
+
+        tk.Label(root, text="LIVE TRANSCRIPT", fg="#888", bg="#111",
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=8, pady=(6, 0))
+        self.trans = scrolledtext.ScrolledText(root, wrap="word", height=8, bg="#1a1a1a",
+                                               fg="#9ca3af", font=("Segoe UI", 9),
+                                               relief="flat", padx=8, pady=6)
+        self.trans.pack(fill="x", padx=8)
+
+        self.entry = tk.Entry(root, bg="#222", fg="#eee", insertbackground="#eee",
+                              relief="flat", font=("Segoe UI", 10))
+        self.entry.pack(fill="x", padx=8, pady=8, ipady=5)
+        self.entry.insert(0, "Type a question + Enter")
+        self.entry.bind("<FocusIn>", lambda e: self.entry.delete(0, "end"))
+        self.entry.bind("<Return>", self.typed)
+
+        threading.Thread(target=self.worker, daemon=True).start()
+        root.after(100, self.drain)
+
+    def worker(self):
+        while True:
+            speaker, audio = self.utter_q.get()
+            if self.paused:
+                continue
+            try:
+                text = self.brain.transcribe(audio)
+                if not text:
+                    continue
+                self.ui_q.put(("t", f"{speaker}: {text}"))
+                hit = self.brain.check(speaker, text)
+                if hit:
+                    self.ui_q.put(("qa", hit))
+            except Exception as e:
+                self.ui_q.put(("t", f"[error] {e}"))
+
+    def typed(self, _):
+        q = self.entry.get().strip()
+        self.entry.delete(0, "end")
+        if not q:
+            return
+        def run():
+            try:
+                self.ui_q.put(("qa", self.brain.ask(q)))
+            except Exception as e:
+                self.ui_q.put(("t", f"[error] {e}"))
+        threading.Thread(target=run, daemon=True).start()
+
+    def drain(self):
+        while not self.ui_q.empty():
+            kind, payload = self.ui_q.get()
+            if kind == "t":
+                self.trans.insert("end", payload + "\n")
+                self.trans.see("end")
+            else:
+                q, a = payload
+                self.answers.insert("end", f"Q: {q}\n", "q")
+                self.answers.insert("end", f"{a}\n\n", "a")
+                self.answers.see("end")
+                with open(HERE / "meeting_log.md", "a", encoding="utf-8") as f:
+                    f.write(f"**Q ({time.strftime('%H:%M')}):** {q}\n\n{a}\n\n")
+        self.root.after(100, self.drain)
+
+    def toggle(self):
+        self.paused = not self.paused
+        self.status.config(text="❚❚ Paused" if self.paused else
+                           getattr(self, "listen_text", "● Listening"),
+                           fg="#f87171" if self.paused else "#4ade80")
+        self.pause_btn.config(text="Resume" if self.paused else "Pause")
+
+    def clear(self):
+        self.answers.delete("1.0", "end")
+        self.trans.delete("1.0", "end")
+
+
+def main():
+    import sys
+    if sys.stderr is None:  # launched with pythonw: keep errors in a file
+        sys.stderr = sys.stdout = open(HERE / "error_log.txt", "a", encoding="utf-8", buffering=1)
+    ap = argparse.ArgumentParser(description="Meeting Copilot")
+    ap.add_argument("--mic", action="store_true", help="also listen to your microphone")
+    ap.add_argument("--threshold", type=float, default=SILENCE_RMS,
+                    help="silence level; raise it if background noise keeps triggering")
+    ap.add_argument("--visible", action="store_true",
+                    help="do NOT hide the window from screen sharing")
+    args = ap.parse_args()
+
+    load_env()
+    if not os.getenv("GROQ_API_KEY"):
+        raise SystemExit("GROQ_API_KEY missing - put it in .env next to copilot.py")
+
+    utter_q, stop = queue.Queue(), threading.Event()
+    speaker = sc.get_microphone(sc.default_speaker().name, include_loopback=True)
+    threading.Thread(target=capture_loop, args=(speaker, "Meeting", utter_q, stop, args.threshold),
+                     daemon=True).start()
+    if args.mic:
+        threading.Thread(target=capture_loop,
+                         args=(sc.default_microphone(), "Me", utter_q, stop, args.threshold),
+                         daemon=True).start()
+
+    root = tk.Tk()
+    app = App(root, Brain(load_notes()), utter_q)
+    if not args.visible:
+        hidden = hide_from_screen_share(root)
+        app.status.config(text=("● Listening · hidden from share" if hidden
+                                else "● Listening · NOT hidden (old Windows?)"))
+        app.listen_text = app.status.cget("text")
+    try:
+        root.mainloop()
+    finally:
+        stop.set()
+
+
+if __name__ == "__main__":
+    main()
