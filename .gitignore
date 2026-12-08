@@ -1,0 +1,11 @@
+# secrets
+.env
+
+# personal meeting data
+meeting_log.md
+error_log.txt
+
+# python
+__pycache__/
+*.pyc
+.venv/
