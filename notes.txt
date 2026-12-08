@@ -1,0 +1,2 @@
+Put background info for the meeting here (agenda, project details, numbers, your role).
+The copilot uses it when answering. You can delete this text.
