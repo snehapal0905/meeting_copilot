@@ -10,6 +10,7 @@ A desktop assistant that listens to your online meetings (Zoom, Google Meet, Tea
 - **Background notes:** put your agenda or project facts in `notes.txt` and answers will use them.
 - **Hidden from screen sharing:** you can see the window, but it doesn't appear in screen shares, recordings or screenshots, and it has no taskbar button.
 - **Moves out of the way:** when your mouse pointer comes over the window, it jumps to the screen corner farthest from the pointer. Hold **Ctrl** to keep it in place so you can scroll or type.
+- **Keyboard shortcuts** that work from any app: **Ctrl+Shift+Q** closes the copilot and **Ctrl+Shift+H** hides or shows it. You can also hold **Ctrl** and click the X.
 - **Type a question** into the input box to ask it yourself.
 - **Answers are saved** to `meeting_log.md`.
 
