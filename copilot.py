@@ -27,8 +27,12 @@ from collections import deque
 from pathlib import Path
 from tkinter import scrolledtext
 
+import warnings
+
 import numpy as np
 import soundcard as sc
+
+warnings.filterwarnings("ignore", message="data discontinuity in recording")
 from groq import Groq
 
 HERE = Path(__file__).parent
@@ -70,6 +74,66 @@ def to_wav_bytes(audio: np.ndarray) -> bytes:
         w.setframerate(SAMPLE_RATE)
         w.writeframes(pcm.tobytes())
     return buf.getvalue()
+
+
+class AudioWatcher:
+    """Listens to EVERY output device (laptop speakers, wired / USB-C earphones,
+    Bluetooth headphones and their 'Hands-Free' call mode) and keeps checking every
+    few seconds, so devices plugged in or paired mid-meeting are picked up.
+    With --mic it also follows whichever microphone is currently the Windows default."""
+
+    def __init__(self, out_q, threshold, use_mic, notify, every_sec=2.0):
+        self.out_q, self.threshold, self.use_mic = out_q, threshold, use_mic
+        self.notify, self.every = notify, every_sec
+        self.active = {}            # device id -> (stop event, name)
+        self.stop = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _launch(self, key, device, label, name):
+        ev = threading.Event()
+        self.active[key] = (ev, name)
+
+        def run():
+            try:
+                capture_loop(device, label, self.out_q, ev, self.threshold)
+            except Exception:
+                pass                # device unplugged / busy: watcher will retry
+            finally:
+                if self.active.get(key, (None,))[0] is ev:
+                    self.active.pop(key, None)
+                    if not ev.is_set():
+                        self.notify(f"[audio] lost: {name}")
+
+        threading.Thread(target=run, daemon=True).start()
+        self.notify(f"[audio] listening: {name}")
+
+    def _drop(self, key):
+        ev, name = self.active.pop(key)
+        ev.set()
+        self.notify(f"[audio] stopped: {name}")
+
+    def _watch(self):
+        while not self.stop.is_set():
+            try:
+                wanted = {}
+                for spk in sc.all_speakers():
+                    wanted["out:" + spk.id] = ("Meeting", spk.name, spk.id, True)
+                if self.use_mic:
+                    m = sc.default_microphone()
+                    wanted["mic:" + m.id] = ("Me", m.name, m.id, False)
+                for key in [k for k in self.active if k not in wanted]:
+                    self._drop(key)
+                for key, (label, name, dev_id, loop) in wanted.items():
+                    if key not in self.active:
+                        dev = sc.get_microphone(dev_id, include_loopback=loop)
+                        self._launch(key, dev, label, ("🎙 " if label == "Me" else "🔊 ") + name)
+            except Exception as e:
+                self.notify(f"[audio] device check failed: {e}")
+            self.stop.wait(self.every)
+        for key in list(self.active):
+            self.active.pop(key)[0].set()
 
 
 def capture_loop(device, label, out_q, stop, threshold):
@@ -390,17 +454,12 @@ def main():
     if not os.getenv("GROQ_API_KEY"):
         raise SystemExit("GROQ_API_KEY missing - put it in .env next to copilot.py")
 
-    utter_q, stop = queue.Queue(), threading.Event()
-    speaker = sc.get_microphone(sc.default_speaker().name, include_loopback=True)
-    threading.Thread(target=capture_loop, args=(speaker, "Meeting", utter_q, stop, args.threshold),
-                     daemon=True).start()
-    if args.mic:
-        threading.Thread(target=capture_loop,
-                         args=(sc.default_microphone(), "Me", utter_q, stop, args.threshold),
-                         daemon=True).start()
-
+    utter_q = queue.Queue()
     root = tk.Tk()
     app = App(root, Brain(load_notes()), utter_q)
+    watcher = AudioWatcher(utter_q, args.threshold, args.mic,
+                           notify=lambda m: app.ui_q.put(("t", m)))
+    watcher.start()
     if not args.visible:
         hidden = hide_from_screen_share(root)
         app.status.config(text=("● Listening · hidden from share" if hidden
@@ -412,7 +471,7 @@ def main():
     try:
         root.mainloop()
     finally:
-        stop.set()
+        watcher.stop.set()
 
 
 if __name__ == "__main__":
