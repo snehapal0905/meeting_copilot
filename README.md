@@ -35,8 +35,8 @@ copy .env.example .env      # then paste your Groq API key into .env
 
 | Command | What it listens to |
 |---|---|
-| `run.bat` | Meeting audio (other people) |
-| `run-with-mic.bat` | Meeting audio + your microphone |
+| `run.bat` | Asks whether to use your microphone too. Press **N** (or wait 10 s) to hear only meeting audio (other people), or **Y** to also hear your microphone |
+| `run.bat --mic` | Meeting audio + your microphone, without asking |
 | `python copilot.py --visible` | Same as `run.bat`, but the window shows in screen shares |
 | `python copilot.py --no-dodge` | Same as `run.bat`, but the window doesn't move away from the mouse |
 | `python copilot.py --threshold 0.02` | Use a higher value if background noise keeps triggering it |
