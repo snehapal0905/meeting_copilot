@@ -44,6 +44,7 @@ copy .env.example .env      # then paste your Groq API key into .env
 ## Notes
 
 - Speakers, headphones and microphones are found automatically and re-checked every 2 seconds. Plug in a headset or connect Bluetooth mid-meeting and it switches to that mic, and with no mic connected it keeps listening to meeting audio. Your own speech shows as `Me:` in the transcript.
+- While meeting audio is playing (and for 0.8 s after), the microphone is ignored, so the meeting coming out of laptop speakers isn't heard twice. Speak after the other person finishes and your question is picked up.
 - The live transcript shows lines like `[audio] listening: Headphones (AirPods)` when a device is connected or removed.
 - Hiding from screen shares needs Windows 10 version 2004 or newer.
 - Your mouse pointer is still visible to others if you move it over the window.

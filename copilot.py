@@ -45,6 +45,7 @@ SILENCE_RMS = 0.008              # below this = silence (tune with --threshold)
 END_SILENCE_SEC = 0.9            # this much silence ends an utterance
 MIN_UTTER_SEC = 0.8              # ignore blips shorter than this
 MAX_UTTER_SEC = 25               # force-cut long monologues
+ECHO_HOLD_SEC = 0.8              # mic stays deaf this long after speakers go quiet
 STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
 CONTEXT_LINES = 12               # transcript lines the LLM sees
@@ -89,6 +90,7 @@ class AudioWatcher:
         self.out_q, self.threshold, self.use_mic = out_q, threshold, use_mic
         self.notify, self.every = notify, every_sec
         self.active = {}            # device id -> (stop event, name)
+        self.playing_until = 0.0    # mic ignores sound until then (speaker echo)
         self.stop = threading.Event()
 
     def start(self):
@@ -100,7 +102,12 @@ class AudioWatcher:
 
         def run():
             try:
-                capture_loop(device, label, self.out_q, ev, self.threshold)
+                if label == "Me":   # skip the mic while the meeting is playing
+                    capture_loop(device, label, self.out_q, ev, self.threshold,
+                                 muted=lambda: time.monotonic() < self.playing_until)
+                else:
+                    capture_loop(device, label, self.out_q, ev, self.threshold,
+                                 on_sound=self._speakers_playing)
             except Exception:
                 pass                # device unplugged / busy: watcher will retry
             finally:
@@ -111,6 +118,9 @@ class AudioWatcher:
 
         threading.Thread(target=run, daemon=True).start()
         self.notify(f"[audio] listening: {name}")
+
+    def _speakers_playing(self):
+        self.playing_until = time.monotonic() + ECHO_HOLD_SEC
 
     def _drop(self, key):
         ev, name = self.active.pop(key)
@@ -143,14 +153,21 @@ class AudioWatcher:
             self.active.pop(key)[0].set()
 
 
-def capture_loop(device, label, out_q, stop, threshold):
-    """Read audio from one device, split on silence, push (label, audio) utterances."""
+def capture_loop(device, label, out_q, stop, threshold, on_sound=None, muted=None):
+    """Read audio from one device, split on silence, push (label, audio) utterances.
+    on_sound() is called for every loud block; while muted() is true everything
+    heard is thrown away (used to keep speaker echo out of the mic)."""
     frames = int(SAMPLE_RATE * BLOCK_SEC)
     chunks, silent_for, speaking = [], 0.0, False
     with device.recorder(samplerate=SAMPLE_RATE, channels=1) as rec:
         while not stop.is_set():
             block = rec.record(numframes=frames).flatten()
             rms = float(np.sqrt(np.mean(block ** 2))) if block.size else 0.0
+            if muted is not None and muted():
+                chunks, silent_for, speaking = [], 0.0, False
+                continue
+            if on_sound is not None and rms > threshold:
+                on_sound()
             if rms > threshold:
                 speaking, silent_for = True, 0.0
                 chunks.append(block)
