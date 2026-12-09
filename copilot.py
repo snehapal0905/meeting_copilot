@@ -3,15 +3,15 @@ Meeting Copilot - listens to your meeting audio, detects questions, and answers 
 
 How it works:
   1. Captures system audio (whatever plays through your speakers: Zoom/Meet/Teams)
-     and optionally your microphone.
+     and your microphone, whichever devices are connected right now.
   2. Cuts the audio into utterances using silence detection.
   3. Transcribes each utterance with Groq Whisper.
   4. Sends recent transcript to a Groq LLM, which decides whether a question was
      asked and, if so, writes a short answer.
   5. Shows transcript + answers in a small always-on-top window.
 
-Run:  python copilot.py            (system audio only)
-      python copilot.py --mic      (system audio + your mic)
+Run:  python copilot.py            (system audio + your mic if one is connected)
+      python copilot.py --no-mic   (system audio only)
 """
 
 import argparse
@@ -81,7 +81,9 @@ class AudioWatcher:
     """Listens to EVERY output device (laptop speakers, wired / USB-C earphones,
     Bluetooth headphones and their 'Hands-Free' call mode) and keeps checking every
     few seconds, so devices plugged in or paired mid-meeting are picked up.
-    With --mic it also follows whichever microphone is currently the Windows default."""
+    It also follows whichever microphone Windows is using right now (laptop mic,
+    headset, Bluetooth, USB), switching when you plug one in or change the default,
+    and carries on with speakers only while no microphone is connected."""
 
     def __init__(self, out_q, threshold, use_mic, notify, every_sec=2.0):
         self.out_q, self.threshold, self.use_mic = out_q, threshold, use_mic
@@ -122,8 +124,12 @@ class AudioWatcher:
                 for spk in sc.all_speakers():
                     wanted["out:" + spk.id] = ("Meeting", spk.name, spk.id, True)
                 if self.use_mic:
-                    m = sc.default_microphone()
-                    wanted["mic:" + m.id] = ("Me", m.name, m.id, False)
+                    try:
+                        m = sc.default_microphone()
+                    except Exception:
+                        m = None        # no microphone connected right now
+                    if m is not None:
+                        wanted["mic:" + m.id] = ("Me", m.name, m.id, False)
                 for key in [k for k in self.active if k not in wanted]:
                     self._drop(key)
                 for key, (label, name, dev_id, loop) in wanted.items():
@@ -519,7 +525,9 @@ def main():
     if sys.stderr is None:  # launched with pythonw: keep errors in a file
         sys.stderr = sys.stdout = open(HERE / "error_log.txt", "a", encoding="utf-8", buffering=1)
     ap = argparse.ArgumentParser(description="Meeting Copilot")
-    ap.add_argument("--mic", action="store_true", help="also listen to your microphone")
+    ap.add_argument("--no-mic", action="store_true",
+                    help="do NOT listen to your microphone (only meeting audio)")
+    ap.add_argument("--mic", action="store_true", help=argparse.SUPPRESS)  # old flag, now default
     ap.add_argument("--threshold", type=float, default=SILENCE_RMS,
                     help="silence level; raise it if background noise keeps triggering")
     ap.add_argument("--visible", action="store_true",
@@ -535,7 +543,7 @@ def main():
     utter_q = queue.Queue()
     root = tk.Tk()
     app = App(root, Brain(load_notes()), utter_q)
-    watcher = AudioWatcher(utter_q, args.threshold, args.mic,
+    watcher = AudioWatcher(utter_q, args.threshold, not args.no_mic,
                            notify=lambda m: app.ui_q.put(("t", m)))
     watcher.start()
     if not args.visible:

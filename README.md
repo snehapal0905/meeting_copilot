@@ -35,14 +35,15 @@ copy .env.example .env      # then paste your Groq API key into .env
 
 | Command | What it listens to |
 |---|---|
-| `run.bat` | Asks whether to use your microphone too. Press **N** (or wait 10 s) to hear only meeting audio (other people), or **Y** to also hear your microphone |
-| `run.bat --mic` | Meeting audio + your microphone, without asking |
+| `run.bat` | Meeting audio (other people) **and** your microphone, picked up automatically |
+| `python copilot.py --no-mic` | Meeting audio only |
 | `python copilot.py --visible` | Same as `run.bat`, but the window shows in screen shares |
 | `python copilot.py --no-dodge` | Same as `run.bat`, but the window doesn't move away from the mouse |
 | `python copilot.py --threshold 0.02` | Use a higher value if background noise keeps triggering it |
 
 ## Notes
 
+- Speakers, headphones and microphones are found automatically and re-checked every 2 seconds. Plug in a headset or connect Bluetooth mid-meeting and it switches to that mic, and with no mic connected it keeps listening to meeting audio. Your own speech shows as `Me:` in the transcript.
 - The live transcript shows lines like `[audio] listening: Headphones (AirPods)` when a device is connected or removed.
 - Hiding from screen shares needs Windows 10 version 2004 or newer.
 - Your mouse pointer is still visible to others if you move it over the window.
