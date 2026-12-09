@@ -22,6 +22,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+import tkinter.font
 import wave
 from collections import deque
 from pathlib import Path
@@ -266,7 +267,10 @@ def start_dodging(root, interval_ms=80, margin=12):
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
             inside = rect.left <= pt.x < rect.right and rect.top <= pt.y < rect.bottom
             ctrl_held = user32.GetAsyncKeyState(VK_CONTROL) & 0x8000
-            if inside and not ctrl_held:
+            mouse_down = user32.GetAsyncKeyState(0x01) & 0x8000      # dragging / resizing
+            on_titlebar = pt.y < rect.top + App.TITLE_H                 # buttons + drag area
+            on_grip = pt.x >= rect.right - 22 and pt.y >= rect.bottom - 22
+            if inside and not (ctrl_held or mouse_down or on_titlebar or on_grip):
                 # corners of the work area (screen minus taskbar) of the window's monitor
                 mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
                 user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
@@ -341,8 +345,10 @@ class App:
 
         root.title("Meeting Copilot")
         root.geometry("460x640+40+40")
+        root.overrideredirect(True)          # custom title bar below
         root.attributes("-topmost", True)
-        root.configure(bg="#111")
+        root.configure(bg="#111", highlightthickness=1, highlightbackground="#333")
+        self._build_titlebar()
 
         top = tk.Frame(root, bg="#111")
         top.pack(fill="x", padx=8, pady=(8, 4))
@@ -423,6 +429,78 @@ class App:
                 with open(HERE / "meeting_log.md", "a", encoding="utf-8") as f:
                     f.write(f"**Q ({time.strftime('%H:%M')}):** {q}\n\n{a}\n\n")
         self.root.after(100, self.drain)
+
+    # ---- custom title bar: minimize / maximize-restore / close ----
+    TITLE_H = 32
+
+    def _build_titlebar(self):
+        root = self.root
+        icons = "Segoe Fluent Icons" if "Segoe Fluent Icons" in tk.font.families() \
+            else "Segoe MDL2 Assets"
+        bar = tk.Frame(root, bg="#202020", height=self.TITLE_H)
+        bar.pack(fill="x", side="top")
+        bar.pack_propagate(False)
+        title = tk.Label(bar, text="  Meeting Copilot", fg="#ccc", bg="#202020",
+                         font=("Segoe UI", 9))
+        title.pack(side="left")
+
+        def btn(glyph, cmd, hover):
+            b = tk.Label(bar, text=glyph, fg="#ddd", bg="#202020", width=6,
+                         font=(icons, 8), cursor="arrow")
+            b.pack(side="right", fill="y")
+            b.bind("<Enter>", lambda e: b.config(bg=hover, fg="#fff"))
+            b.bind("<Leave>", lambda e: b.config(bg="#202020", fg="#ddd"))
+            b.bind("<ButtonRelease-1>", lambda e: cmd())
+            return b
+
+        btn("", root.destroy, "#c42b1c")                 # X  close
+        self.max_btn = btn("", self.toggle_max, "#3a3a3a")  # ▢ maximize
+        btn("", self.minimize, "#3a3a3a")                # − minimize
+
+        # drag the window by its title bar
+        def press(e):
+            self._drag = (e.x_root - root.winfo_x(), e.y_root - root.winfo_y())
+        def move(e):
+            if self._maxed:
+                return
+            root.geometry(f"+{e.x_root - self._drag[0]}+{e.y_root - self._drag[1]}")
+        for w in (bar, title):
+            w.bind("<ButtonPress-1>", press)
+            w.bind("<B1-Motion>", move)
+            w.bind("<Double-Button-1>", lambda e: self.toggle_max())
+        self._maxed, self._normal_geo = False, None
+
+        # resize grip, bottom-right corner
+        grip = tk.Label(root, text="◢", fg="#555", bg="#111", cursor="size_nw_se",
+                        font=("Segoe UI", 9))
+        grip.place(relx=1.0, rely=1.0, anchor="se")
+        def grip_press(e):
+            self._grip = (e.x_root, e.y_root, root.winfo_width(), root.winfo_height())
+        def grip_move(e):
+            x0, y0, w0, h0 = self._grip
+            root.geometry(f"{max(320, w0 + e.x_root - x0)}x{max(300, h0 + e.y_root - y0)}")
+        grip.bind("<ButtonPress-1>", grip_press)
+        grip.bind("<B1-Motion>", grip_move)
+
+    def minimize(self):
+        # no taskbar button (hidden from screen share), so minimize = hide.
+        # Bring it back with Ctrl+Shift+H.
+        self.root.withdraw()
+
+    def toggle_max(self):
+        import ctypes
+        from ctypes import wintypes
+        root = self.root
+        if self._maxed:
+            root.geometry(self._normal_geo)
+            self.max_btn.config(text="")
+        else:
+            self._normal_geo = root.geometry()
+            wa = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(wa), 0)  # work area
+            root.geometry(f"{wa.right - wa.left}x{wa.bottom - wa.top}+{wa.left}+{wa.top}")
+            self.max_btn.config(text="")
+        self._maxed = not self._maxed
 
     def toggle(self):
         self.paused = not self.paused
